@@ -2,6 +2,8 @@
 
 > Canonical configurable BLE mesh transport for Capacitor apps: discovery, GATT links, chunking, bounded reassembly, deduplication, multi-hop relay, background lifecycle hooks and a stable cross-platform API — plus an optional attributed-RSSI proximity surface. Product identity, discovery UUID policy, cryptography and payload semantics stay in the consuming app; this plugin only owns the radio.
 
+Needs: A Capacitor app on Android or iOS (Node.js 22+ to build) and Bluetooth LE between nearby phones. No internet, no account, no money, no Nostr, no Lightning.
+
 Capacitor plugin, not a pure JS library: TypeScript definitions + native Android (Java) + native iOS (Swift). Android is fully implemented, including RSSI sampling. iOS implements the core transport but not RSSI sampling (a known gap, not an oversight — see API notes below). Web has no BLE hardware: radio methods (`start`/`broadcast`/`send`) reject, lifecycle/RSSI methods resolve as inert no-ops, `getStatus()` reports a fixed unsupported shape.
 
 Full wire protocol (envelope JSON, chunk header, defaults/bounds, compatibility policy): [docs/contract.md](docs/contract.md).
