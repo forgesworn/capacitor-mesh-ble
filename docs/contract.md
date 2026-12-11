@@ -95,6 +95,16 @@ Values outside a safety range are clamped. Android requests MTU 247 and caps eac
 
 Android uses a write characteristic and a reverse notify characteristic so two Android peers need one physical GATT connection. A random advertised tiebreak selects the initiator and connection caps/backoff contain churn. Products that enable `foregroundService` receive a connected-device foreground service with product-supplied notification copy.
 
+Android also exposes the optional read-only characteristic
+`29b8d9f3-2c2b-4ed1-a12c-7401e5b7b381`. Its value is one unsigned byte giving
+the maximum length of a complete frame characteristic write, including the
+chunk header, for the requesting GATT connection. It is the negotiated ATT MTU
+minus three bytes, capped at 168, with 20 used before negotiation. Clients
+that cannot query the local ATT MTU can read this value before sending. If the
+characteristic is absent, use 20 bytes. The iOS radio and earlier Android
+radios do not expose the characteristic. Chunk and envelope encodings stay
+at version 1 on both paths.
+
 iOS declares and uses CoreBluetooth central/peripheral roles. `setKeepaliveFrame` lets the host provide a safe, already-signed liveness frame that native code may repeat while WebKit is suspended. Payload interpretation remains entirely in the host.
 
 ## Rotating discovery UUIDs

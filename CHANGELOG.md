@@ -18,6 +18,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Android GATT servers expose an optional read-only packet size so clients
+  without local ATT MTU access can use the write size negotiated for their link.
+
 - A Capacitor-free Android `MeshBleRadio` library for native hosts. The Capacitor
   plugin and native library compile the same radio, wire and foreground-service
   sources. Native hosts own runtime permission prompts and explicitly close the

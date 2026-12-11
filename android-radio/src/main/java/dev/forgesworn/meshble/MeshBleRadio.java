@@ -102,6 +102,7 @@ public final class MeshBleRadio implements AutoCloseable {
     // Descriptor a client writes to subscribe to notifications.
     private static final UUID FRAME_CHARACTERISTIC_UUID = UUID.fromString("29b8d9f3-2c2b-4ed1-a12c-7401e5b7b37f");
     private static final UUID INBOX_CHARACTERISTIC_UUID = UUID.fromString("29b8d9f3-2c2b-4ed1-a12c-7401e5b7b380");
+    private static final UUID WRITE_BUDGET_CHARACTERISTIC_UUID = UUID.fromString("29b8d9f3-2c2b-4ed1-a12c-7401e5b7b381");
     private static final UUID CCCD_UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb");
 
     private static final int REQUESTED_MTU = 247;
@@ -490,6 +491,13 @@ public final class MeshBleRadio implements AutoCloseable {
         );
         inbox.addDescriptor(cccd);
         service.addCharacteristic(inbox);
+        service.addCharacteristic(
+            new BluetoothGattCharacteristic(
+                WRITE_BUDGET_CHARACTERISTIC_UUID,
+                BluetoothGattCharacteristic.PROPERTY_READ,
+                BluetoothGattCharacteristic.PERMISSION_READ
+            )
+        );
         inboxCharacteristic = inbox;
         return gattServer.addService(service);
     }
@@ -1382,6 +1390,27 @@ public final class MeshBleRadio implements AutoCloseable {
 
         @Override
         @SuppressLint("MissingPermission")
+        public void onCharacteristicReadRequest(
+            BluetoothDevice device,
+            int requestId,
+            int offset,
+            BluetoothGattCharacteristic characteristic
+        ) {
+            BluetoothGattServer server = gattServer;
+            if (server == null || device == null) return;
+            ServerLink link = serverLinks.get(device.getAddress());
+            if (!running || link == null || characteristic == null || !WRITE_BUDGET_CHARACTERISTIC_UUID.equals(characteristic.getUuid())) {
+                server.sendResponse(device, requestId, BluetoothGatt.GATT_READ_NOT_PERMITTED, offset, null);
+            } else if (offset < 0 || offset > 1) {
+                server.sendResponse(device, requestId, BluetoothGatt.GATT_INVALID_OFFSET, offset, null);
+            } else {
+                byte[] value = offset == 0 ? new byte[] { MeshBleWire.writeBudgetValue(link.mtu) } : new byte[0];
+                server.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, value);
+            }
+        }
+
+        @Override
+        @SuppressLint("MissingPermission")
         public void onDescriptorWriteRequest(
             BluetoothDevice device,
             int requestId,
@@ -1627,7 +1656,7 @@ public final class MeshBleRadio implements AutoCloseable {
         final String address;
         final BluetoothDevice device;
         final MeshBleQueue queue = new MeshBleQueue();
-        int mtu = 23;
+        volatile int mtu = 23;
         boolean subscribed = false;
         boolean writing = false;
 

@@ -18,6 +18,11 @@ final class MeshBleWire {
 
     private MeshBleWire() {}
 
+    /** Maximum complete characteristic value for the ATT write request. */
+    static byte writeBudgetValue(int mtu) {
+        return (byte) Math.min(CHUNK_HEADER_BYTES + DEFAULT_MAX_CHUNK_PAYLOAD, Math.max(23, mtu) - 3);
+    }
+
     static List<byte[]> fragment(int mtu, byte[] envelope, int messageId) {
         return fragment(mtu, envelope, messageId, DEFAULT_MAX_CHUNK_PAYLOAD, DEFAULT_MAX_CHUNKS);
     }
