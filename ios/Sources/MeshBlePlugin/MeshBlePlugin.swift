@@ -22,11 +22,9 @@ public class MeshBlePlugin: CAPPlugin, CAPBridgedPlugin, CBCentralManagerDelegat
     private let broadcastPeer = "*"
     private let frameCharacteristicUUID = CBUUID(string: "29B8D9F3-2C2B-4ED1-A12C-7401E5B7B37F")
 
-    private let chunkMagic: UInt8 = 0x4d
-    private let chunkVersion: UInt8 = 0x01
-    private let chunkHeaderBytes = 8
-    private let maxChunkPayload = 160
-    private let maxChunks = 255
+    private let wideFrameCharacteristicUUID = CBUUID(string: "29B8D9F3-2C2B-4ED1-A12C-7401E5B7B382")
+    private let maxPendingEnvelopes = 16
+    private let wideReassemblyLimit: TimeInterval = 300
     private var maxEnvelopeBytes = 8192
     private var initialHops = 0
     private var maxSeenIds = 512
@@ -67,7 +65,7 @@ public class MeshBlePlugin: CAPPlugin, CAPBridgedPlugin, CBCentralManagerDelegat
 
     private var peripherals: [UUID: CBPeripheral] = [:]
     private var writableCharacteristics: [UUID: CBCharacteristic] = [:]
-    private var writeQueues: [UUID: [Data]] = [:]
+    private var writeQueues: [UUID: WriteQueue] = [:]
     private var writingPeripherals = Set<UUID>()
 
     private var inbound: [String: Reassembly] = [:]
@@ -373,7 +371,13 @@ public class MeshBlePlugin: CAPPlugin, CAPBridgedPlugin, CBCentralManagerDelegat
             permissions: [.writeable]
         )
         let service = CBMutableService(type: serviceUUID, primary: true)
-        service.characteristics = [characteristic]
+        let wideCharacteristic = CBMutableCharacteristic(
+            type: wideFrameCharacteristicUUID,
+            properties: [.write, .writeWithoutResponse],
+            value: nil,
+            permissions: [.writeable]
+        )
+        service.characteristics = [characteristic, wideCharacteristic]
         frameCharacteristic = characteristic
         manager.add(service)
         emitStatus()
@@ -487,23 +491,14 @@ public class MeshBlePlugin: CAPPlugin, CAPBridgedPlugin, CBCentralManagerDelegat
     }
 
     private func writeEnvelope(target: String, envelope: Data) -> Int {
-        let targets = targetPeripherals(target)
-        for peripheral in targets {
-            let chunks = chunksFor(peripheral: peripheral, envelope: envelope)
-            txChunks += chunks.count
-            enqueue(chunks, for: peripheral)
-        }
-        return targets.count
+        targetPeripherals(target).filter { enqueue(envelope, for: $0) }.count
     }
 
     /// Re-flood a received envelope to every writable peripheral EXCEPT the source.
     private func floodEnvelope(_ envelope: Data, exceptSource source: String) {
         let exceptId = UUID(uuidString: source)
-        for peripheral in Array(peripherals.values) where writableCharacteristics[peripheral.identifier] != nil {
-            if peripheral.identifier == exceptId { continue }
-            let chunks = chunksFor(peripheral: peripheral, envelope: envelope)
-            txChunks += chunks.count
-            enqueue(chunks, for: peripheral)
+        for peripheral in Array(peripherals.values) where peripheral.identifier != exceptId {
+            _ = enqueue(envelope, for: peripheral)
         }
     }
 
@@ -517,106 +512,91 @@ public class MeshBlePlugin: CAPPlugin, CAPBridgedPlugin, CBCentralManagerDelegat
         return Array(peripherals.values).filter { writableCharacteristics[$0.identifier] != nil }
     }
 
-    private func chunksFor(peripheral: CBPeripheral, envelope: Data) -> [Data] {
-        let maximumWrite = peripheral.maximumWriteValueLength(for: .withResponse)
-        let payloadBytes = max(1, min(maxChunkPayload, maximumWrite - chunkHeaderBytes))
-        let total = max(1, Int(ceil(Double(envelope.count) / Double(payloadBytes))))
-        guard total <= maxChunks else { return [] }
-
-        let messageId = UInt32.random(in: UInt32.min...UInt32.max)
-        var chunks = [Data]()
-        chunks.reserveCapacity(total)
-
-        for index in 0..<total {
-            let from = index * payloadBytes
-            let to = min(envelope.count, from + payloadBytes)
-            var chunk = Data()
-            chunk.append(chunkMagic)
-            chunk.append(chunkVersion)
-            chunk.append(UInt8((messageId >> 24) & 0xff))
-            chunk.append(UInt8((messageId >> 16) & 0xff))
-            chunk.append(UInt8((messageId >> 8) & 0xff))
-            chunk.append(UInt8(messageId & 0xff))
-            chunk.append(UInt8(index))
-            chunk.append(UInt8(total))
-            if from < to {
-                chunk.append(envelope.subdata(in: from..<to))
-            }
-            chunks.append(chunk)
-        }
-
-        return chunks
-    }
-
-    private func enqueue(_ chunks: [Data], for peripheral: CBPeripheral) {
-        guard !chunks.isEmpty else { return }
+    private func enqueue(_ envelope: Data, for peripheral: CBPeripheral) -> Bool {
         let id = peripheral.identifier
-        writeQueues[id, default: []].append(contentsOf: chunks)
+        guard let characteristic = writableCharacteristics[id] else { return false }
+        // This limit fits a single ATT request, including on peers that reject prepared writes.
+        let maximumWrite = peripheral.maximumWriteValueLength(for: .withoutResponse)
+        let chunks = MeshBleWire.fragment(
+            envelope,
+            messageId: UInt32.random(in: UInt32.min...UInt32.max),
+            maximumWrite: maximumWrite,
+            allowWide: characteristic.uuid == wideFrameCharacteristicUUID
+        )
+        guard let first = chunks.first else { return false }
+        let wide = first[first.startIndex + 1] == 2
+        let queue = writeQueues[id] ?? WriteQueue()
+        guard queue.append(chunks, wide: wide) else {
+            droppedFrames += 1
+            rememberError("BLE peer transmit queue full")
+            return false
+        }
+        writeQueues[id] = queue
+        txChunks += chunks.count
         flush(peripheral)
         emitStatus()
+        return true
     }
 
     private func flush(_ peripheral: CBPeripheral) {
         let id = peripheral.identifier
         guard running, !writingPeripherals.contains(id),
               let characteristic = writableCharacteristics[id],
-              var queue = writeQueues[id],
-              !queue.isEmpty else {
+              let next = writeQueues[id]?.poll() else {
             return
         }
 
-        let next = queue.removeFirst()
-        writeQueues[id] = queue
         writingPeripherals.insert(id)
         peripheral.writeValue(next, for: characteristic, type: .withResponse)
-        emitStatus()
     }
 
-    private func handleChunk(source: String, data: Data) {
-        guard data.count >= chunkHeaderBytes else {
-            dropInboundFrame()
-            return
-        }
-        let bytes = [UInt8](data)
-        guard bytes[0] == chunkMagic, bytes[1] == chunkVersion else {
+    private func handleChunk(source: String, data: Data, allowWide: Bool) {
+        guard let chunk = MeshBleWire.parse(data, allowWide: allowWide), chunk.total <= maxEnvelopeBytes else {
             dropInboundFrame()
             return
         }
         rxChunks += 1
 
-        let messageId = UInt32(bytes[2]) << 24 | UInt32(bytes[3]) << 16 | UInt32(bytes[4]) << 8 | UInt32(bytes[5])
-        let index = Int(bytes[6])
-        let total = Int(bytes[7])
-        guard total >= 1, index < total else {
+        let now = ProcessInfo.processInfo.systemUptime
+        inbound = inbound.filter { $0.value.expiresAt > now }
+
+        let key = "\(source):\(chunk.messageId)"
+        let partial: Reassembly
+        if let existing = inbound[key] {
+            partial = existing
+        } else {
+            guard inbound.count < maxPendingEnvelopes else {
+                dropInboundFrame()
+                return
+            }
+            partial = Reassembly(chunk: chunk, now: now, ttl: reassemblyTtl)
+            inbound[key] = partial
+        }
+        guard partial.total == chunk.total, partial.wide == chunk.wide else {
+            inbound.removeValue(forKey: key)
             dropInboundFrame()
             return
         }
-
-        pruneReassembly()
-
-        let key = "\(source):\(messageId)"
-        var reassembly = inbound[key] ?? Reassembly(total: total)
-        guard reassembly.total == total else {
+        if partial.chunks[chunk.index] != nil { return }
+        guard chunk.payload.count <= maxEnvelopeBytes - partial.bytes else {
             inbound.removeValue(forKey: key)
             dropInboundFrame()
             return
         }
 
-        let payload = data.subdata(in: chunkHeaderBytes..<data.count)
-        if reassembly.add(index: index, data: payload, maxBytes: maxEnvelopeBytes) {
+        partial.chunks[chunk.index] = chunk.payload
+        partial.bytes += chunk.payload.count
+        if chunk.wide { partial.expiresAt = min(now + reassemblyTtl, partial.startedAt + wideReassemblyLimit) }
+        if partial.chunks.count == partial.total {
             inbound.removeValue(forKey: key)
-            if let envelope = reassembly.join(), envelope.count <= maxEnvelopeBytes {
+            if let envelope = partial.join() {
                 handleEnvelope(source: source, data: envelope)
             } else {
                 dropInboundFrame()
             }
-        } else if reassembly.bytes > maxEnvelopeBytes {
-            inbound.removeValue(forKey: key)
-            dropInboundFrame()
-        } else {
-            inbound[key] = reassembly
+        } else if !chunk.wide {
+            emitStatus()
         }
-        emitStatus()
     }
 
     private func handleEnvelope(source: String, data: Data) {
@@ -722,11 +702,6 @@ public class MeshBlePlugin: CAPPlugin, CAPBridgedPlugin, CBCentralManagerDelegat
         return true
     }
 
-    private func pruneReassembly() {
-        let now = Date()
-        inbound = inbound.filter { now.timeIntervalSince($0.value.createdAt) <= reassemblyTtl }
-    }
-
     private func learnPeer(_ peer: String, at peripheralId: UUID) {
         let previous = peerPeripheralIds.updateValue(peripheralId, forKey: peer)
         if previous != peripheralId {
@@ -820,7 +795,7 @@ public class MeshBlePlugin: CAPPlugin, CAPBridgedPlugin, CBCentralManagerDelegat
         // our scan set. We only asked CoreBluetooth for services in that set, so every
         // returned service is a mesh candidate; probe each for our frame characteristic.
         for service in services where scanUUIDs.isEmpty || scanUUIDs.contains(service.uuid) {
-            peripheral.discoverCharacteristics([frameCharacteristicUUID], for: service)
+            peripheral.discoverCharacteristics([frameCharacteristicUUID, wideFrameCharacteristicUUID], for: service)
             emitStatus()
         }
     }
@@ -833,7 +808,8 @@ public class MeshBlePlugin: CAPPlugin, CAPBridgedPlugin, CBCentralManagerDelegat
             dropPeripheral(peripheral)
             return
         }
-        for characteristic in characteristics where characteristic.uuid == frameCharacteristicUUID {
+        if let characteristic = characteristics.first(where: { $0.uuid == wideFrameCharacteristicUUID })
+            ?? characteristics.first(where: { $0.uuid == frameCharacteristicUUID }) {
             writableCharacteristics[peripheral.identifier] = characteristic
             flush(peripheral)
             emitStatus()
@@ -884,29 +860,67 @@ public class MeshBlePlugin: CAPPlugin, CAPBridgedPlugin, CBCentralManagerDelegat
     public func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveWrite requests: [CBATTRequest]) {
         var result = CBATTError.success
         for request in requests {
-            guard request.characteristic.uuid == frameCharacteristicUUID, let value = request.value else {
+            let wide = request.characteristic.uuid == wideFrameCharacteristicUUID
+            guard wide || request.characteristic.uuid == frameCharacteristicUUID,
+                  request.offset == 0, let value = request.value else {
                 result = .requestNotSupported
                 dropInboundFrame()
                 continue
             }
-            handleChunk(source: request.central.identifier.uuidString, data: value)
+            handleChunk(source: request.central.identifier.uuidString, data: value, allowWide: wide)
         }
         if let first = requests.first {
             peripheral.respond(to: first, withResult: result)
         }
     }
 
-    private struct Reassembly {
+    private final class WriteQueue {
+        private var chunks: [Data] = []
+        private var first = 0
+        private var bytes = 0
+
+        var count: Int { chunks.count - first }
+
+        func append(_ batch: [Data], wide: Bool) -> Bool {
+            let maxChunks = wide ? MeshBleWire.maxWideChunks : 512
+            let maxBytes = wide ? MeshBleWire.maxEnvelopeBytes + MeshBleWire.maxWideChunks * MeshBleWire.wideHeader : 128 * 1024
+            let addedBytes = batch.reduce(0) { $0 + $1.count }
+            guard batch.count <= maxChunks - count, addedBytes <= maxBytes - bytes else { return false }
+            chunks.append(contentsOf: batch)
+            bytes += addedBytes
+            return true
+        }
+
+        func poll() -> Data? {
+            guard count > 0 else { return nil }
+            let next = chunks[first]
+            chunks[first] = Data()
+            bytes -= next.count
+            first += 1
+            if count == 0 {
+                chunks.removeAll(keepingCapacity: true)
+                first = 0
+            } else if first >= 512, first >= count {
+                chunks.removeFirst(first)
+                first = 0
+            }
+            return next
+        }
+    }
+
+    private final class Reassembly {
         let total: Int
-        let createdAt = Date()
+        let wide: Bool
+        let startedAt: TimeInterval
+        var expiresAt: TimeInterval
         var chunks: [Int: Data] = [:]
         var bytes = 0
 
-        mutating func add(index: Int, data: Data, maxBytes: Int) -> Bool {
-            guard chunks[index] == nil else { return false }
-            chunks[index] = data
-            bytes += data.count
-            return chunks.count == total && bytes <= maxBytes
+        init(chunk: MeshBleWire.Chunk, now: TimeInterval, ttl: TimeInterval) {
+            total = chunk.total
+            wide = chunk.wide
+            startedAt = now
+            expiresAt = now + ttl
         }
 
         func join() -> Data? {

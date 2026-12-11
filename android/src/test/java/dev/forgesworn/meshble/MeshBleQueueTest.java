@@ -25,6 +25,19 @@ public class MeshBleQueueTest {
     }
 
     @Test
+    public void extendedQueueAdmitsOneFullEnvelopeAtMinimumMtu() {
+        MeshBleQueue queue = new MeshBleQueue();
+        List<byte[]> frame = MeshBleWire.fragment(23, new byte[65_536], 1, true);
+        assertTrue(queue.offerFrame(frame));
+        assertEquals(6554, queue.size());
+        assertEquals(131_076, queue.bytes());
+        assertFalse(queue.offerFrame(frame));
+        assertFalse(queue.offerFrame(List.of(new byte[1])));
+        for (byte[] packet : frame) assertArrayEquals(packet, queue.poll());
+        assertEquals(0, queue.bytes());
+    }
+
+    @Test
     public void bytesBoundIsIndependentOfChunkCountAndClearReleasesCapacity() {
         MeshBleQueue queue = new MeshBleQueue();
         assertTrue(queue.offerFrame(List.of(new byte[128 * 1024])));

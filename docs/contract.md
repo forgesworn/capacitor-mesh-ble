@@ -59,7 +59,7 @@ Unknown versions, wrong rooms, self-origin frames, malformed fields, duplicate i
 
 ## Chunk header
 
-Every GATT write/notification starts with this eight-byte header:
+The original GATT write and notification characteristics use version 1 with an eight-byte header.
 
 | Byte | Meaning |
 | --- | --- |
@@ -75,7 +75,41 @@ Frozen fixture for message id `0x01020304`, first and only chunk:
 4d 01 01 02 03 04 00 01
 ```
 
-The Android JVM suite freezes this header and exercises out-of-order bidirectional reassembly, malformed input, oversize rejection, bounded deduplication and deterministic connection arbitration.
+Two optional characteristics advertise support for extended chunk counts.
+
+| Direction | Extended characteristic | Availability |
+| --- | --- | --- |
+| Client write | `29b8d9f3-2c2b-4ed1-a12c-7401e5b7b382` | Android and iOS |
+| Server notification | `29b8d9f3-2c2b-4ed1-a12c-7401e5b7b383` | Android |
+
+Senders use the extended write only when it is discovered and extended notifications
+only for a peer subscribed to that characteristic. Either extended characteristic
+accepts version 1. When an envelope fits in 255 chunks for the link, the sender
+uses version 1. Otherwise it uses the ten-byte version 2 header on the extended
+characteristic.
+
+| Byte | Meaning |
+| --- | --- |
+| 0 | Magic `0x4d` |
+| 1 | Chunk version `0x02` |
+| 2-5 | Big-endian unsigned message id |
+| 6-7 | Big-endian unsigned zero-based chunk index |
+| 8-9 | Big-endian unsigned total chunk count, 1-6554 |
+
+Frozen fixture for the first chunk of a 3061-byte envelope at a 20-byte ATT write
+size, with message id `0x01020304` and 307 chunks.
+
+```text
+4d 02 01 02 03 04 00 00 01 33
+```
+
+Both chunk versions carry the same version 1 JSON envelope. Native receivers
+hold at most 16 partial envelopes. New chunks can renew the configured idle
+timeout for extended frames, up to five minutes from the first chunk. Per-peer
+queues admit complete frames within 512 chunks and 128 KiB for version 1.
+Version 2 can use up to 6554 chunks and 131076 bytes, enough for a single
+65536-byte envelope at a 20-byte ATT write size. A stalled peer's existing
+queue stays in order when a new frame exceeds capacity.
 
 ## Defaults and bounds
 
@@ -102,8 +136,8 @@ chunk header, for the requesting GATT connection. It is the negotiated ATT MTU
 minus three bytes, capped at 168, with 20 used before negotiation. Clients
 that cannot query the local ATT MTU can read this value before sending. If the
 characteristic is absent, use 20 bytes. The iOS radio and earlier Android
-radios do not expose the characteristic. Chunk and envelope encodings stay
-at version 1 on both paths.
+radios do not expose the characteristic. The same budget applies to both
+frame characteristics and includes either version's header.
 
 iOS declares and uses CoreBluetooth central/peripheral roles. `setKeepaliveFrame` lets the host provide a safe, already-signed liveness frame that native code may repeat while WebKit is suspended. Payload interpretation remains entirely in the host.
 

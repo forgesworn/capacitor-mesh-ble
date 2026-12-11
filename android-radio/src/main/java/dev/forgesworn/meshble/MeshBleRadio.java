@@ -103,9 +103,13 @@ public final class MeshBleRadio implements AutoCloseable {
     private static final UUID FRAME_CHARACTERISTIC_UUID = UUID.fromString("29b8d9f3-2c2b-4ed1-a12c-7401e5b7b37f");
     private static final UUID INBOX_CHARACTERISTIC_UUID = UUID.fromString("29b8d9f3-2c2b-4ed1-a12c-7401e5b7b380");
     private static final UUID WRITE_BUDGET_CHARACTERISTIC_UUID = UUID.fromString("29b8d9f3-2c2b-4ed1-a12c-7401e5b7b381");
+    private static final UUID WIDE_FRAME_CHARACTERISTIC_UUID = UUID.fromString("29b8d9f3-2c2b-4ed1-a12c-7401e5b7b382");
+    private static final UUID WIDE_INBOX_CHARACTERISTIC_UUID = UUID.fromString("29b8d9f3-2c2b-4ed1-a12c-7401e5b7b383");
     private static final UUID CCCD_UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb");
 
     private static final int REQUESTED_MTU = 247;
+    private static final int MAX_PENDING_ENVELOPES = 16;
+    private static final long WIDE_REASSEMBLY_LIMIT_MS = 300_000L;
     private static final int MAX_SERVICE_DISCOVERY_ATTEMPTS = 4;
     private static final String TAG = "MeshBle";
     private static final int MANUF_ID = 0xFFFF; // advert manufacturer-data id for our tiebreak
@@ -118,7 +122,7 @@ public final class MeshBleRadio implements AutoCloseable {
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final Map<String, Link> links = new ConcurrentHashMap<>(); // links WE initiated (client role)
     private final Map<String, ServerLink> serverLinks = new ConcurrentHashMap<>(); // peers that connected to US (server role)
-    private final Map<String, Reassembly> inbound = new ConcurrentHashMap<>();
+    private final Map<String, Reassembly> inbound = new HashMap<>();
     private final Map<String, String> peerAddresses = new ConcurrentHashMap<>();
     private final LinkedHashMap<String, Boolean> seenIds = new LinkedHashMap<>();
     // Per-session random tiebreak: on discovery, only the HIGHER tiebreak initiates
@@ -134,7 +138,6 @@ public final class MeshBleRadio implements AutoCloseable {
     private BluetoothLeAdvertiser advertiser;
     private BluetoothLeScanner scanner;
     private BluetoothGattServer gattServer;
-    private BluetoothGattCharacteristic inboxCharacteristic; // server→client NOTIFY channel
 
     private UUID serviceUuid;
     // The UUIDs the SCANNER filters for. Always contains serviceUuid; a product that
@@ -308,13 +311,13 @@ public final class MeshBleRadio implements AutoCloseable {
             }
             queuedChunks += linkQueued;
             if (linkWriting) queuedChunks += 1;
-            if (link.characteristic != null) writablePeers += 1;
+            if (link.characteristic != null && !link.subscribing) writablePeers += 1;
 
             MeshBleObject peer = new MeshBleObject();
             peer.put("address", link.address);
             peer.put("peerIds", peerIdsFor(link.address));
             peer.put("connected", link.gatt != null);
-            peer.put("writable", link.characteristic != null);
+            peer.put("writable", link.characteristic != null && !link.subscribing);
             peer.put("mtu", link.mtu);
             peer.put("queuedChunks", linkQueued);
             peer.put("writing", linkWriting);
@@ -324,7 +327,7 @@ public final class MeshBleRadio implements AutoCloseable {
         int subscribedServerLinks = 0;
         for (ServerLink server : serverLinks.values()) {
             synchronized (server) {
-                if (server.subscribed) subscribedServerLinks += 1;
+                if (server.inbox != null) subscribedServerLinks += 1;
                 queuedChunks += server.queue.size() + (server.writing ? 1 : 0);
             }
         }
@@ -470,27 +473,8 @@ public final class MeshBleRadio implements AutoCloseable {
         if (gattServer == null) return false;
 
         BluetoothGattService service = new BluetoothGattService(serviceUuid, BluetoothGattService.SERVICE_TYPE_PRIMARY);
-        // Client → server: the peer who initiated the link WRITEs frames here.
-        BluetoothGattCharacteristic frameCharacteristic = new BluetoothGattCharacteristic(
-            FRAME_CHARACTERISTIC_UUID,
-            BluetoothGattCharacteristic.PROPERTY_WRITE | BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE,
-            BluetoothGattCharacteristic.PERMISSION_WRITE
-        );
-        service.addCharacteristic(frameCharacteristic);
-        // Server → client: we NOTIFY frames back over the SAME link, so the peer
-        // that connected to us never needs to open a second connection. This is the
-        // reverse channel that makes role arbitration (one link per pair) safe.
-        BluetoothGattCharacteristic inbox = new BluetoothGattCharacteristic(
-            INBOX_CHARACTERISTIC_UUID,
-            BluetoothGattCharacteristic.PROPERTY_NOTIFY,
-            BluetoothGattCharacteristic.PERMISSION_READ
-        );
-        BluetoothGattDescriptor cccd = new BluetoothGattDescriptor(
-            CCCD_UUID,
-            BluetoothGattDescriptor.PERMISSION_READ | BluetoothGattDescriptor.PERMISSION_WRITE
-        );
-        inbox.addDescriptor(cccd);
-        service.addCharacteristic(inbox);
+        service.addCharacteristic(writeCharacteristic(FRAME_CHARACTERISTIC_UUID));
+        service.addCharacteristic(inboxCharacteristic(INBOX_CHARACTERISTIC_UUID));
         service.addCharacteristic(
             new BluetoothGattCharacteristic(
                 WRITE_BUDGET_CHARACTERISTIC_UUID,
@@ -498,8 +482,33 @@ public final class MeshBleRadio implements AutoCloseable {
                 BluetoothGattCharacteristic.PERMISSION_READ
             )
         );
-        inboxCharacteristic = inbox;
+        service.addCharacteristic(writeCharacteristic(WIDE_FRAME_CHARACTERISTIC_UUID));
+        service.addCharacteristic(inboxCharacteristic(WIDE_INBOX_CHARACTERISTIC_UUID));
         return gattServer.addService(service);
+    }
+
+    private static BluetoothGattCharacteristic writeCharacteristic(UUID uuid) {
+        return new BluetoothGattCharacteristic(
+            uuid,
+            BluetoothGattCharacteristic.PROPERTY_WRITE | BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE,
+            BluetoothGattCharacteristic.PERMISSION_WRITE
+        );
+    }
+
+    private static BluetoothGattCharacteristic inboxCharacteristic(UUID uuid) {
+        BluetoothGattCharacteristic inbox = new BluetoothGattCharacteristic(
+            uuid,
+            BluetoothGattCharacteristic.PROPERTY_NOTIFY,
+            BluetoothGattCharacteristic.PERMISSION_READ
+        );
+        inbox.addDescriptor(
+            new BluetoothGattDescriptor(CCCD_UUID, BluetoothGattDescriptor.PERMISSION_READ | BluetoothGattDescriptor.PERMISSION_WRITE)
+        );
+        return inbox;
+    }
+
+    private static boolean isInbox(UUID uuid) {
+        return INBOX_CHARACTERISTIC_UUID.equals(uuid) || WIDE_INBOX_CHARACTERISTIC_UUID.equals(uuid);
     }
 
     @SuppressLint("MissingPermission")
@@ -640,7 +649,7 @@ public final class MeshBleRadio implements AutoCloseable {
             synchronized (server) {
                 server.queue.clear();
                 server.writing = false;
-                server.subscribed = false;
+                server.inbox = null;
             }
         }
         serverLinks.clear();
@@ -653,9 +662,9 @@ public final class MeshBleRadio implements AutoCloseable {
             }
             gattServer = null;
         }
-        inboxCharacteristic = null;
-
-        inbound.clear();
+        synchronized (inbound) {
+            inbound.clear();
+        }
         forgetAllPeers();
         lastAttempt.clear();
         tiebreak = null;
@@ -761,9 +770,10 @@ public final class MeshBleRadio implements AutoCloseable {
     private int broadcastEnvelope(byte[] envelope, String excludeAddress) {
         int queued = 0;
         for (Link link : links.values()) {
-            if (link.characteristic == null) continue; // not yet ready to write
+            BluetoothGattCharacteristic write = link.characteristic;
+            if (write == null || link.subscribing) continue;
             if (excludeAddress != null && excludeAddress.equals(link.address)) continue;
-            List<byte[]> chunks = chunksFor(link.mtu, envelope);
+            List<byte[]> chunks = chunksFor(link.mtu, envelope, WIDE_FRAME_CHARACTERISTIC_UUID.equals(write.getUuid()));
             if (chunks.isEmpty()) continue;
             if (enqueue(link, chunks)) {
                 txChunks += chunks.size();
@@ -771,21 +781,29 @@ public final class MeshBleRadio implements AutoCloseable {
             }
         }
         for (ServerLink server : serverLinks.values()) {
-            if (!server.subscribed) continue; // client hasn't enabled notifications yet
             if (excludeAddress != null && excludeAddress.equals(server.address)) continue;
-            List<byte[]> chunks = chunksFor(server.mtu, envelope);
-            if (chunks.isEmpty()) continue;
-            if (enqueueServer(server, chunks)) {
-                txChunks += chunks.size();
+            boolean accepted;
+            synchronized (server) {
+                if (server.inbox == null) continue;
+                List<byte[]> chunks = chunksFor(server.mtu, envelope, WIDE_INBOX_CHARACTERISTIC_UUID.equals(server.inbox.getUuid()));
+                if (chunks.isEmpty()) continue;
+                accepted = server.queue.offerFrame(chunks);
+                if (accepted) txChunks += chunks.size();
+            }
+            if (accepted) {
+                mainHandler.post(() -> flushServer(server));
                 queued += 1;
+            } else {
+                droppedFrames += 1;
+                rememberError("BLE peer transmit queue full");
             }
         }
         return queued;
     }
 
-    private List<byte[]> chunksFor(int mtu, byte[] envelope) {
+    private List<byte[]> chunksFor(int mtu, byte[] envelope, boolean allowWide) {
         int messageId = (int) (System.nanoTime() ^ UUID.randomUUID().getLeastSignificantBits());
-        return MeshBleWire.fragment(mtu, envelope, messageId);
+        return MeshBleWire.fragment(mtu, envelope, messageId, allowWide);
     }
 
     private boolean enqueue(Link link, List<byte[]> chunks) {
@@ -799,27 +817,20 @@ public final class MeshBleRadio implements AutoCloseable {
         return true;
     }
 
-    private boolean enqueueServer(ServerLink server, List<byte[]> chunks) {
-        if (!server.queue.offerFrame(chunks)) {
-            droppedFrames += 1;
-            rememberError("BLE peer transmit queue full");
-            return false;
-        }
-        mainHandler.post(() -> flushServer(server));
-        emitStatus();
-        return true;
-    }
-
     /** Push the next queued chunk to a peer that connected to US, over the NOTIFY
      *  characteristic. Flow-controlled by onNotificationSent (one in flight), so it
      *  mirrors the client-side flush() write loop. */
     @SuppressWarnings("deprecation")
     @SuppressLint("MissingPermission")
     private void flushServer(ServerLink server) {
-        if (!running || gattServer == null || inboxCharacteristic == null || !server.subscribed || server.writing) return;
+        BluetoothGattServer gatt = gattServer;
+        if (!running || gatt == null) return;
 
         byte[] next;
+        BluetoothGattCharacteristic inbox;
         synchronized (server) {
+            inbox = server.inbox;
+            if (inbox == null || server.writing) return;
             next = server.queue.poll();
             if (next == null) return;
             server.writing = true;
@@ -827,11 +838,10 @@ public final class MeshBleRadio implements AutoCloseable {
 
         boolean accepted;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            accepted =
-                gattServer.notifyCharacteristicChanged(server.device, inboxCharacteristic, false, next) == BluetoothStatusCodes.SUCCESS;
+            accepted = gatt.notifyCharacteristicChanged(server.device, inbox, false, next) == BluetoothStatusCodes.SUCCESS;
         } else {
-            inboxCharacteristic.setValue(next);
-            accepted = gattServer.notifyCharacteristicChanged(server.device, inboxCharacteristic, false);
+            inbox.setValue(next);
+            accepted = gatt.notifyCharacteristicChanged(server.device, inbox, false);
         }
 
         if (!accepted) {
@@ -905,19 +915,20 @@ public final class MeshBleRadio implements AutoCloseable {
      *  peer) just leaves this link write-only, which still works. */
     @SuppressWarnings("deprecation")
     @SuppressLint("MissingPermission")
-    private void subscribeInbox(BluetoothGatt gatt, BluetoothGattService service) {
-        if (gatt == null || service == null) return;
-        BluetoothGattCharacteristic inbox = service.getCharacteristic(INBOX_CHARACTERISTIC_UUID);
+    private void subscribeInbox(BluetoothGatt gatt, BluetoothGattService service, Link link) {
+        BluetoothGattCharacteristic inbox = service.getCharacteristic(WIDE_INBOX_CHARACTERISTIC_UUID);
+        if (inbox == null) inbox = service.getCharacteristic(INBOX_CHARACTERISTIC_UUID);
         if (inbox == null) return;
+        BluetoothGattDescriptor cccd = inbox.getDescriptor(CCCD_UUID);
+        if (cccd == null) return;
         try {
-            gatt.setCharacteristicNotification(inbox, true);
-            BluetoothGattDescriptor cccd = inbox.getDescriptor(CCCD_UUID);
-            if (cccd == null) return;
+            if (!gatt.setCharacteristicNotification(inbox, true)) return;
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                gatt.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE);
+                link.subscribing =
+                    gatt.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) == BluetoothStatusCodes.SUCCESS;
             } else {
                 cccd.setValue(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE);
-                gatt.writeDescriptor(cccd);
+                link.subscribing = gatt.writeDescriptor(cccd);
             }
         } catch (RuntimeException e) {
             Log.w(TAG, "subscribeInbox failed: " + e.getMessage());
@@ -927,7 +938,7 @@ public final class MeshBleRadio implements AutoCloseable {
     @SuppressWarnings("deprecation")
     @SuppressLint("MissingPermission")
     private void flush(Link link) {
-        if (!running || link.gatt == null || link.characteristic == null || link.writing) return;
+        if (!running || link.gatt == null || link.characteristic == null || link.subscribing || link.writing) return;
 
         byte[] next;
         synchronized (link) {
@@ -957,47 +968,42 @@ public final class MeshBleRadio implements AutoCloseable {
         emitStatus();
     }
 
-    private void handleChunk(String source, byte[] chunk) {
-        if (isBlank(source)) {
-            dropInboundFrame();
-            return;
-        }
-        MeshBleWire.Chunk parsed = MeshBleWire.parse(chunk);
-        if (parsed == null) {
+    private void handleChunk(String source, byte[] chunk, boolean allowWide) {
+        MeshBleWire.Chunk parsed = MeshBleWire.parse(chunk, allowWide);
+        if (isBlank(source) || parsed == null || parsed.total() > maxEnvelopeBytes) {
             dropInboundFrame();
             return;
         }
         rxChunks += 1;
 
-        pruneReassembly();
-
         String key = source + ":" + parsed.messageId();
-        Reassembly reassembly = inbound.computeIfAbsent(key, (ignored) -> new Reassembly(parsed.total(), maxEnvelopeBytes));
-        if (reassembly.total != parsed.total()) {
-            inbound.remove(key);
+        byte[] envelope = null;
+        boolean rejected;
+        long now = SystemClock.elapsedRealtime();
+        synchronized (inbound) {
+            inbound.values().removeIf((partial) -> partial.expiresAt <= now);
+            Reassembly partial = inbound.get(key);
+            if (partial == null && inbound.size() < MAX_PENDING_ENVELOPES) {
+                partial = new Reassembly(parsed, maxEnvelopeBytes, now, reassemblyTtlMs);
+                inbound.put(key, partial);
+            }
+            rejected = partial == null || !partial.add(parsed, now, reassemblyTtlMs);
+            if (rejected) {
+                inbound.remove(key);
+            } else if (partial.wire.complete()) {
+                envelope = partial.wire.join(maxEnvelopeBytes);
+                inbound.remove(key);
+                rejected = envelope == null;
+            }
+        }
+        if (rejected) {
             dropInboundFrame();
-            return;
-        }
-
-        if (!reassembly.add(parsed)) {
-            inbound.remove(key);
-            dropInboundFrame();
-            return;
-        }
-
-        if (!reassembly.isComplete()) {
-            emitStatus();
-            return;
-        }
-
-        inbound.remove(key);
-        byte[] envelope = reassembly.join();
-        if (envelope != null && envelope.length <= maxEnvelopeBytes) {
+        } else if (envelope != null) {
             handleEnvelope(source, envelope);
-        } else {
-            dropInboundFrame();
+            emitStatus();
+        } else if (!parsed.wide()) {
+            emitStatus();
         }
-        emitStatus();
     }
 
     private void handleEnvelope(String source, byte[] envelopeBytes) {
@@ -1100,15 +1106,6 @@ public final class MeshBleRadio implements AutoCloseable {
                 it.remove();
             }
             return true;
-        }
-    }
-
-    private void pruneReassembly() {
-        long now = System.currentTimeMillis();
-        for (Map.Entry<String, Reassembly> entry : inbound.entrySet()) {
-            if (now - entry.getValue().createdAt > reassemblyTtlMs) {
-                inbound.remove(entry.getKey());
-            }
         }
     }
 
@@ -1215,7 +1212,7 @@ public final class MeshBleRadio implements AutoCloseable {
         synchronized (server) {
             server.queue.clear();
             server.writing = false;
-            server.subscribed = false;
+            server.inbox = null;
         }
         forgetPeersAtAddress(address);
         emitStatus();
@@ -1420,19 +1417,37 @@ public final class MeshBleRadio implements AutoCloseable {
             int offset,
             byte[] value
         ) {
-            boolean handled = false;
-            if (running && device != null && descriptor != null && CCCD_UUID.equals(descriptor.getUuid()) && value != null) {
-                boolean enable = value.length >= 2 && (value[0] & 0xff) != 0; // ENABLE_NOTIFICATION_VALUE = {0x01,0x00}
-                ServerLink server = serverLinks.computeIfAbsent(device.getAddress(), (ignored) -> new ServerLink(device));
+            BluetoothGattCharacteristic inbox = descriptor == null ? null : descriptor.getCharacteristic();
+            boolean enable = Arrays.equals(value, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE);
+            boolean disable = Arrays.equals(value, BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE);
+            boolean handled =
+                running &&
+                device != null &&
+                inbox != null &&
+                isInbox(inbox.getUuid()) &&
+                CCCD_UUID.equals(descriptor.getUuid()) &&
+                !preparedWrite &&
+                offset == 0 &&
+                (enable || disable);
+            ServerLink server = null;
+            if (handled) {
+                server = serverLinks.computeIfAbsent(device.getAddress(), (ignored) -> new ServerLink(device));
                 synchronized (server) {
-                    server.subscribed = enable;
+                    if (enable && server.inbox != inbox) {
+                        server.queue.clear();
+                        server.inbox = inbox;
+                    } else if (disable && server.inbox == inbox) {
+                        server.queue.clear();
+                        server.inbox = null;
+                    }
                 }
-                handled = true;
-                Log.d(TAG, "server: " + (enable ? "subscribed " : "unsubscribed ") + tail(device.getAddress()));
-                if (enable) mainHandler.post(() -> flushServer(server)); // drain anything queued before subscribe
             }
             if (responseNeeded && gattServer != null) {
                 gattServer.sendResponse(device, requestId, handled ? BluetoothGatt.GATT_SUCCESS : BluetoothGatt.GATT_FAILURE, offset, null);
+            }
+            if (enable && server != null) {
+                ServerLink subscribed = server;
+                mainHandler.post(() -> flushServer(subscribed));
             }
             emitStatus();
         }
@@ -1474,14 +1489,17 @@ public final class MeshBleRadio implements AutoCloseable {
             byte[] value
         ) {
             int status = BluetoothGatt.GATT_FAILURE;
+            UUID uuid = characteristic == null ? null : characteristic.getUuid();
+            boolean wide = WIDE_FRAME_CHARACTERISTIC_UUID.equals(uuid);
             if (
                 running &&
-                characteristic != null &&
-                FRAME_CHARACTERISTIC_UUID.equals(characteristic.getUuid()) &&
+                device != null &&
+                (wide || FRAME_CHARACTERISTIC_UUID.equals(uuid)) &&
+                !preparedWrite &&
                 offset == 0 &&
                 value != null
             ) {
-                handleChunk(device.getAddress(), value);
+                handleChunk(device.getAddress(), value, wide);
                 status = BluetoothGatt.GATT_SUCCESS;
             } else {
                 dropInboundFrame();
@@ -1560,34 +1578,49 @@ public final class MeshBleRadio implements AutoCloseable {
                 retryServiceDiscovery(gatt, link);
                 return;
             }
-            BluetoothGattCharacteristic characteristic = service.getCharacteristic(FRAME_CHARACTERISTIC_UUID);
-            if (characteristic == null) {
-                retryServiceDiscovery(gatt, link);
-                return;
+            BluetoothGattCharacteristic characteristic = service.getCharacteristic(WIDE_FRAME_CHARACTERISTIC_UUID);
+            if (characteristic == null) characteristic = service.getCharacteristic(FRAME_CHARACTERISTIC_UUID);
+            synchronized (link) {
+                subscribeInbox(gatt, service, link);
+                link.characteristic = characteristic;
+                link.serviceDiscoveryAttempts = 0;
             }
-            link.characteristic = characteristic;
-            link.serviceDiscoveryAttempts = 0;
+            if (link.subscribing) {
+                mainHandler.postDelayed(() -> {
+                    if (links.get(address) == link && link.subscribing) {
+                        rememberError("BLE notification subscription timed out");
+                        closeLink(address);
+                    }
+                }, 5000);
+            }
             Log.d(TAG, "linked " + tail(address) + " (frame characteristic ready)");
-            // Subscribe to the peer's NOTIFY channel so this single link is
-            // bidirectional (they WRITE to us is not applicable here — WE are the
-            // client, so THEY notify US over INBOX). Best-effort: if the peer is an
-            // older build with no inbox characteristic, we still have the write path.
-            subscribeInbox(gatt, service);
             emitStatus();
             mainHandler.post(() -> flush(link));
         }
 
         @Override
+        public void onDescriptorWrite(BluetoothGatt gatt, BluetoothGattDescriptor descriptor, int status) {
+            String address = addressFor(gatt);
+            Link link = address == null ? null : links.get(address);
+            if (link == null || link.gatt != gatt || !CCCD_UUID.equals(descriptor.getUuid())) return;
+            synchronized (link) {
+                link.subscribing = false;
+            }
+            mainHandler.post(() -> flush(link));
+            emitStatus();
+        }
+
+        @Override
         @SuppressWarnings("deprecation")
         public void onCharacteristicChanged(BluetoothGatt gatt, BluetoothGattCharacteristic characteristic) {
-            if (characteristic == null || !INBOX_CHARACTERISTIC_UUID.equals(characteristic.getUuid())) return;
-            handleChunk(addressFor(gatt), characteristic.getValue());
+            onCharacteristicChanged(gatt, characteristic, characteristic == null ? null : characteristic.getValue());
         }
 
         @Override
         public void onCharacteristicChanged(BluetoothGatt gatt, BluetoothGattCharacteristic characteristic, byte[] value) {
-            if (characteristic == null || !INBOX_CHARACTERISTIC_UUID.equals(characteristic.getUuid())) return;
-            handleChunk(addressFor(gatt), value);
+            UUID uuid = characteristic == null ? null : characteristic.getUuid();
+            if (!isInbox(uuid)) return;
+            handleChunk(addressFor(gatt), value, WIDE_INBOX_CHARACTERISTIC_UUID.equals(uuid));
         }
 
         @Override
@@ -1625,8 +1658,9 @@ public final class MeshBleRadio implements AutoCloseable {
         final String address;
         final MeshBleQueue queue = new MeshBleQueue();
         BluetoothGatt gatt;
-        BluetoothGattCharacteristic characteristic;
-        int mtu = 23;
+        volatile BluetoothGattCharacteristic characteristic;
+        volatile boolean subscribing;
+        volatile int mtu = 23;
         boolean writing = false;
         boolean servicesRequested = false;
         int serviceDiscoveryAttempts = 0;
@@ -1657,7 +1691,7 @@ public final class MeshBleRadio implements AutoCloseable {
         final BluetoothDevice device;
         final MeshBleQueue queue = new MeshBleQueue();
         volatile int mtu = 23;
-        boolean subscribed = false;
+        BluetoothGattCharacteristic inbox;
         boolean writing = false;
 
         ServerLink(BluetoothDevice device) {
@@ -1669,26 +1703,25 @@ public final class MeshBleRadio implements AutoCloseable {
     private static final class Reassembly {
 
         final int total;
-        final long createdAt = System.currentTimeMillis();
-        final int maxBytes;
+        final boolean wide;
+        final long startedAt;
+        long expiresAt;
         final MeshBleWire.Reassembly wire;
 
-        Reassembly(int total, int maxBytes) {
-            this.total = total;
-            this.maxBytes = maxBytes;
-            this.wire = new MeshBleWire.Reassembly(total);
+        Reassembly(MeshBleWire.Chunk first, int maxBytes, long now, long ttl) {
+            total = first.total();
+            wide = first.wide();
+            startedAt = now;
+            expiresAt = now + ttl;
+            wire = new MeshBleWire.Reassembly(total, maxBytes);
         }
 
-        boolean add(MeshBleWire.Chunk chunk) {
-            return wire.add(chunk);
-        }
-
-        boolean isComplete() {
-            return wire.complete();
-        }
-
-        byte[] join() {
-            return wire.join(maxBytes);
+        boolean add(MeshBleWire.Chunk chunk, long now, long ttl) {
+            if (total != chunk.total() || wide != chunk.wide()) return false;
+            if (wide && wire.contains(chunk.index())) return true;
+            if (!wire.add(chunk)) return false;
+            if (wide) expiresAt = Math.min(now + ttl, startedAt + WIDE_REASSEMBLY_LIMIT_MS);
+            return true;
         }
     }
 }

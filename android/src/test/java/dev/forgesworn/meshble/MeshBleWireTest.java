@@ -33,6 +33,38 @@ public class MeshBleWireTest {
     }
 
     @Test
+    public void extendedHeaderMatchesTheBrowserFixtureAndKeepsLegacyWritesCompatible() {
+        byte[] envelope = new byte[3061];
+        assertTrue(MeshBleWire.fragment(23, envelope, 0x01020304).isEmpty());
+        List<byte[]> chunks = MeshBleWire.fragment(23, envelope, 0x01020304, true);
+        assertEquals(307, chunks.size());
+        assertArrayEquals(new byte[] { 0x4d, 2, 1, 2, 3, 4, 0, 0, 1, 0x33 }, java.util.Arrays.copyOf(chunks.get(0), 10));
+        assertNull(MeshBleWire.parse(chunks.get(0)));
+        assertNull(MeshBleWire.parse(java.util.Arrays.copyOf(chunks.get(0), 10), true));
+        assertTrue(chunks.stream().allMatch((packet) -> packet.length <= 20));
+
+        byte[] legacy = MeshBleWire.fragment(23, new byte[3060], 1, true).get(0);
+        assertArrayEquals(MeshBleWire.parse(legacy).payload(), MeshBleWire.parse(legacy, true).payload());
+        assertFalse(MeshBleWire.parse(legacy, true).wide());
+    }
+
+    @Test
+    public void reassemblesTheLargestEnvelopeAtMinimumMtuAndEnforcesByteLimit() {
+        byte[] envelope = new byte[65_536];
+        for (int i = 0; i < envelope.length; i++) envelope[i] = (byte) (i % 251);
+        List<byte[]> chunks = MeshBleWire.fragment(23, envelope, 0x10203040, true);
+        assertEquals(6554, chunks.size());
+        Collections.reverse(chunks);
+        MeshBleWire.Reassembly receiver = new MeshBleWire.Reassembly(chunks.size(), envelope.length);
+        for (byte[] packet : chunks) assertTrue(receiver.add(MeshBleWire.parse(packet, true)));
+        assertArrayEquals(envelope, receiver.join(envelope.length));
+
+        MeshBleWire.Reassembly bounded = new MeshBleWire.Reassembly(chunks.size(), envelope.length - 1);
+        for (byte[] packet : chunks.subList(0, chunks.size() - 1)) assertTrue(bounded.add(MeshBleWire.parse(packet, true)));
+        assertFalse(bounded.add(MeshBleWire.parse(chunks.get(chunks.size() - 1), true)));
+    }
+
+    @Test
     public void fragmentsAndReassemblesOutOfOrderInBothDirections() {
         assertRoundTrip("A-to-B:" + "x".repeat(900), 0x10203040);
         assertRoundTrip("B-to-A:" + "y".repeat(700), 0x50607080);

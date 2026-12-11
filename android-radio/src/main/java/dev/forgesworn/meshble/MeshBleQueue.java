@@ -9,14 +9,25 @@ final class MeshBleQueue {
 
     private static final int MAX_CHUNKS = 512;
     private static final int MAX_BYTES = 128 * 1024;
+    private static final int MAX_WIDE_BYTES =
+        MeshBleWire.MAX_ENVELOPE_BYTES + MeshBleWire.MAX_WIDE_CHUNKS * MeshBleWire.WIDE_CHUNK_HEADER_BYTES;
     private final ArrayDeque<byte[]> chunks = new ArrayDeque<>();
     private int bytes;
 
     synchronized boolean offerFrame(List<byte[]> frame) {
-        if (frame.isEmpty() || frame.size() > MAX_CHUNKS - chunks.size()) return false;
+        if (frame.isEmpty()) return false;
+        byte[] first = frame.get(0);
+        boolean wide =
+            first != null &&
+            first.length > MeshBleWire.WIDE_CHUNK_HEADER_BYTES &&
+            first[0] == MeshBleWire.CHUNK_MAGIC &&
+            first[1] == MeshBleWire.WIDE_CHUNK_VERSION;
+        int maxChunks = wide ? MeshBleWire.MAX_WIDE_CHUNKS : MAX_CHUNKS;
+        int maxBytes = wide ? MAX_WIDE_BYTES : MAX_BYTES;
+        if (frame.size() > maxChunks - chunks.size()) return false;
         int added = 0;
         for (byte[] chunk : frame) {
-            if (chunk == null || chunk.length == 0 || chunk.length > MAX_BYTES - bytes - added) return false;
+            if (chunk == null || chunk.length == 0 || chunk.length > maxBytes - bytes - added) return false;
             added += chunk.length;
         }
         for (byte[] chunk : frame) chunks.add(chunk.clone());
