@@ -491,11 +491,13 @@ public final class MeshBleRadio implements AutoCloseable {
         );
         inbox.addDescriptor(cccd);
         service.addCharacteristic(inbox);
-        service.addCharacteristic(new BluetoothGattCharacteristic(
-            WRITE_BUDGET_CHARACTERISTIC_UUID,
-            BluetoothGattCharacteristic.PROPERTY_READ,
-            BluetoothGattCharacteristic.PERMISSION_READ
-        ));
+        service.addCharacteristic(
+            new BluetoothGattCharacteristic(
+                WRITE_BUDGET_CHARACTERISTIC_UUID,
+                BluetoothGattCharacteristic.PROPERTY_READ,
+                BluetoothGattCharacteristic.PERMISSION_READ
+            )
+        );
         inboxCharacteristic = inbox;
         return gattServer.addService(service);
     }
@@ -1388,12 +1390,16 @@ public final class MeshBleRadio implements AutoCloseable {
 
         @Override
         @SuppressLint("MissingPermission")
-        public void onCharacteristicReadRequest(BluetoothDevice device, int requestId, int offset, BluetoothGattCharacteristic characteristic) {
+        public void onCharacteristicReadRequest(
+            BluetoothDevice device,
+            int requestId,
+            int offset,
+            BluetoothGattCharacteristic characteristic
+        ) {
             BluetoothGattServer server = gattServer;
             if (server == null || device == null) return;
             ServerLink link = serverLinks.get(device.getAddress());
-            if (!running || link == null || characteristic == null ||
-                !WRITE_BUDGET_CHARACTERISTIC_UUID.equals(characteristic.getUuid())) {
+            if (!running || link == null || characteristic == null || !WRITE_BUDGET_CHARACTERISTIC_UUID.equals(characteristic.getUuid())) {
                 server.sendResponse(device, requestId, BluetoothGatt.GATT_READ_NOT_PERMITTED, offset, null);
             } else if (offset < 0 || offset > 1) {
                 server.sendResponse(device, requestId, BluetoothGatt.GATT_INVALID_OFFSET, offset, null);

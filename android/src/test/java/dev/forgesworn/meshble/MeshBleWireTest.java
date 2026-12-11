@@ -18,7 +18,7 @@ public class MeshBleWireTest {
         byte[] envelope = new byte[27_540];
         List<byte[]> packets = MeshBleWire.fragment(247, envelope, 9);
         assertFalse(packets.isEmpty());
-        assertTrue(packets.stream().allMatch(packet -> packet.length <= 0xa8));
+        assertTrue(packets.stream().allMatch((packet) -> packet.length <= 0xa8));
         MeshBleWire.Reassembly receiver = new MeshBleWire.Reassembly(packets.size());
         for (byte[] packet : packets) assertTrue(receiver.add(MeshBleWire.parse(packet)));
         assertArrayEquals(envelope, receiver.join(32 * 1024));
