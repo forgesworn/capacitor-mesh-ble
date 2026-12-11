@@ -10,6 +10,21 @@ import org.junit.Test;
 public class MeshBleWireTest {
 
     @Test
+    public void freezesTheUnsignedGattWriteBudgetAndFitsTheFullRoomEnvelopeWhenNegotiated() {
+        assertEquals(0x14, Byte.toUnsignedInt(MeshBleWire.writeBudgetValue(23)));
+        assertEquals(0x4d, Byte.toUnsignedInt(MeshBleWire.writeBudgetValue(80)));
+        assertEquals(0xa8, Byte.toUnsignedInt(MeshBleWire.writeBudgetValue(247)));
+        assertEquals(0xa8, Byte.toUnsignedInt(MeshBleWire.writeBudgetValue(517)));
+        byte[] envelope = new byte[27_540];
+        List<byte[]> packets = MeshBleWire.fragment(247, envelope, 9);
+        assertFalse(packets.isEmpty());
+        assertTrue(packets.stream().allMatch(packet -> packet.length <= 0xa8));
+        MeshBleWire.Reassembly receiver = new MeshBleWire.Reassembly(packets.size());
+        for (byte[] packet : packets) assertTrue(receiver.add(MeshBleWire.parse(packet)));
+        assertArrayEquals(envelope, receiver.join(32 * 1024));
+    }
+
+    @Test
     public void freezesTheSharedFlockAndMeatchatChunkHeader() {
         byte[] payload = "fixture".getBytes(StandardCharsets.UTF_8);
         List<byte[]> chunks = MeshBleWire.fragment(247, payload, 0x01020304);
